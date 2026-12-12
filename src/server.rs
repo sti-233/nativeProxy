@@ -39,6 +39,8 @@ pub struct State {
     )>,
     pub allow: Vec<crate::net::Network>,
     pub deny: Vec<crate::net::Network>,
+    /// 本机管理模式的瞬时窗口状态，所有连接共享。
+    pub local_admin: Arc<crate::mock::LocalAdmin>,
     /// 连源站用的 TLS 客户端配置，**整个进程只建一次**。
     ///
     /// 以前是在 `open_origin` 里每请求现建一个 `ClientConfig`。这不只是
@@ -94,6 +96,7 @@ impl State {
             redirect,
             allow,
             deny,
+            local_admin: Arc::new(crate::mock::LocalAdmin::default()),
             server_cfgs: std::sync::Mutex::new(std::collections::HashMap::new()),
         }))
     }
@@ -114,13 +117,16 @@ impl State {
             .cert_for(host, self.ca.as_ref(), self.redirect.as_ref())?;
         let certified = cert.into_certified_key();
         // builder 默认就是 TLS 1.2 + 1.3，和 Python 版的 minimum_version 一致
-        let cfg = Arc::new(
+        let mut server_cfg =
             rustls::ServerConfig::builder_with_provider(Arc::new(crypto_provider()))
                 .with_safe_default_protocol_versions()
                 .expect("默认协议版本")
                 .with_no_client_auth()
-                .with_cert_resolver(Arc::new(SingleCert(Arc::new(certified)))),
-        );
+                .with_cert_resolver(Arc::new(SingleCert(Arc::new(certified))));
+        // mock 规范要求 ALPN 只宣告 http/1.1，避免客户端协商 h2 后
+        // 发出我们不认识的格式。对普通代理流量也无负面影响（本来就是 HTTP/1.1）。
+        server_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let cfg = Arc::new(server_cfg);
         self.server_cfgs
             .lock()
             .unwrap()
@@ -541,157 +547,221 @@ async fn serve_origin(
     }
     log_debug!("{peer_s}: 已为 {sni} 完成本地 TLS 终止");
 
-    // 读请求头
+    // ── keep-alive：一条 TLS 连接上循环处理多个请求 ────────────────
+    // `buf` 跨轮次保留未消费字节（下一次请求的头可能已经和上一次的
+    // body 一起到达）。单连接最多处理 MAX 个请求，防恶意无限复用。
+    const MAX_REQUESTS_PER_CONN: usize = 1000;
     let mut buf: Vec<u8> = Vec::with_capacity(2048);
-    loop {
-        if http::find_sub(&buf, b"\r\n\r\n").is_some() {
+
+    for _ in 0..MAX_REQUESTS_PER_CONN {
+        // 读请求头（buf 里不够才去 socket 读）
+        loop {
+            if http::find_sub(&buf, b"\r\n\r\n").is_some() {
+                break;
+            }
+            if buf.len() > http::MAX_HTTP_HEAD {
+                log_warn!("{peer_s}: 请求头过长，放弃");
+                let _ = channel
+                    .write(&http::error_response(
+                        431,
+                        "Request Header Fields Too Large",
+                        &cors,
+                    ))
+                    .await;
+                channel.shutdown().await;
+                return;
+            }
+            match channel.read(4096).await {
+                Ok(v) if v.is_empty() => {
+                    log_debug!("{peer_s}: TLS 连接在发请求前关闭");
+                    channel.shutdown().await;
+                    return;
+                }
+                Ok(v) => buf.extend_from_slice(&v),
+                Err(e) => {
+                    log_debug!("{peer_s}: 读请求失败：{e}");
+                    return;
+                }
+            }
+        }
+
+        let head_end = http::find_sub(&buf, b"\r\n\r\n").unwrap() + 4;
+        let request_head = buf[..head_end].to_vec();
+        // tail 在本轮内被消费；消费不完的（body 之后的数据）留给下一轮
+        let tail = buf[head_end..].to_vec();
+
+        cors = http::cors_headers(&request_head, cfg);
+        let (method, target) = http::parse_request_head(&request_head);
+
+        // 客户端要不要复用连接：HTTP/1.1 默认复用，带 close 或 1.0 则关闭。
+        let req_close = {
+            let c = http::header(&request_head, "connection").to_ascii_lowercase();
+            let v10 = request_head.starts_with(b"HTTP/1.0");
+            c.split(',').any(|t| t.trim() == "close") || v10
+        };
+        let close = req_close; // 回给客户端的响应据此决定 Connection 头
+
+        // Upgrade：在路由之前判 502（规范第 8 节）
+        if http::header(&request_head, "upgrade").to_ascii_lowercase() == "websocket"
+            || !http::header(&request_head, "upgrade").is_empty()
+        {
+            let bytes = crate::mock::upgrade_error(close);
+            let _ = channel.write(&bytes).await;
+            log_info!("{peer_s}: {sni} Upgrade -> 502");
+            buf = tail;
+            if close {
+                break;
+            }
+            continue;
+        }
+
+        if let Some(preflight) = http::preflight_response(&request_head, cfg) {
+            let _ = channel.write(&preflight).await;
+            log_info!("{peer_s}: {sni} 预检请求本地应答（{target}）");
+            buf = tail;
+            if close {
+                break;
+            }
+            continue;
+        }
+
+        // ── mock 端点分派（规范 mock.md） ──────────────────────────
+        // host 取 SNI；path 剥离查询串。命中 Mock/Reject/Status 时
+        // 不连源站，直接回伪造应答。
+        let action = crate::mock::match_route(sni, &target, cfg, &state.local_admin);
+        if action != crate::mock::Action::Passthrough {
+            let path = crate::mock::path_of(&target);
+            // checkCodeV3 是本机管理模式的关闭信号：副作用（关窗）必须先于
+            // 应答——即使写回失败，窗口也已经关了（规范 5.2）。
+            if matches!(action, crate::mock::Action::CheckCode(_)) {
+                state.local_admin.on_check_served();
+            }
+            if let Some(reply) = crate::mock::action_reply(action, &method) {
+                let bytes = crate::mock::render(reply, &method, close);
+                let _ = channel.write(&bytes).await;
+                log_info!(
+                    "https {method} {sni} {path} -> {}",
+                    crate::mock::action_name(action)
+                );
+            }
+            buf = tail;
+            if close {
+                break;
+            }
+            continue;
+        }
+
+        // 跳板页：这个域名的所有路径都由代理自己回一页 HTML（不连源站）。
+        if origin::serves_landing(sni, cfg) {
+            serve_landing(&mut channel, sni, &target, cfg, &cors, peer_s).await;
+            break; // 跳板页回应带 Connection: close
+        }
+
+        // 按「SNI + 路径」的路由规则：命中就回 302 把客户端指过去
+        let path = http::path_of(&target);
+        if let Some(routed) = origin::resolve_route(sni, &path, cfg) {
+            let location = routed.location();
+            log_info!("{peer_s}: {sni}{path} 命中路由规则 -> 302 {location}");
+            let _ = channel
+                .write(&http::redirect_response(&location, 302, &cors))
+                .await;
             break;
         }
-        if buf.len() > http::MAX_HTTP_HEAD {
-            log_warn!("{peer_s}: 请求头过长，放弃");
-            let _ = channel
-                .write(&http::error_response(
-                    431,
-                    "Request Header Fields Too Large",
-                    &cors,
-                ))
-                .await;
-            return;
-        }
-        match channel.read(4096).await {
-            Ok(v) if v.is_empty() => {
-                log_debug!("{peer_s}: TLS 连接在发请求前关闭");
-                return;
-            }
-            Ok(v) => buf.extend_from_slice(&v),
-            Err(e) => {
-                log_debug!("{peer_s}: 读请求失败：{e}");
-                return;
-            }
-        }
-    }
 
-    let head_end = http::find_sub(&buf, b"\r\n\r\n").unwrap() + 4;
-    let request_head = buf[..head_end].to_vec();
-    let leftover = buf[head_end..].to_vec();
-
-    cors = http::cors_headers(&request_head, cfg);
-    let (method, target) = http::parse_request_head(&request_head);
-
-    if let Some(preflight) = http::preflight_response(&request_head, cfg) {
-        let _ = channel.write(&preflight).await;
-        log_info!("{peer_s}: {sni} 预检请求本地应答（{target}）");
-        return;
-    }
-
-    // 跳板页：这个域名的所有路径都由代理自己回一页 HTML（不连源站）。
-    // 放在路由规则之前——跳板页的意义就是「服务全关时还能打开」。
-    if origin::serves_landing(sni, cfg) {
-        serve_landing(&mut channel, sni, &target, cfg, &cors, peer_s).await;
-        return;
-    }
-
-    // 按「SNI + 路径」的路由规则：命中就回 302 把客户端指过去
-    let path = http::path_of(&target);
-    if let Some(routed) = origin::resolve_route(sni, &path, cfg) {
-        let location = routed.location();
-        log_info!("{peer_s}: {sni}{path} 命中路由规则 -> 302 {location}");
-        let _ = channel
-            .write(&http::redirect_response(&location, 302, &cors))
-            .await;
-        return;
-    }
-
-    let out_path = origin::origin_target(origin, &target, false);
-    let body_in = match read_request_body(&mut channel, &request_head, &leftover).await {
-        Ok(b) => b,
-        Err(e) => {
-            log_warn!("{peer_s}: {e}");
-            let _ = channel
-                .write(&http::error_response(502, "Bad Gateway", &cors))
-                .await;
-            return;
-        }
-    };
-    let request = http::build_origin_request(
-        &method,
-        &out_path,
-        &origin.host_header(),
-        &request_head,
-        &body_in,
-        if cfg.forward_client_ip { client_ip } else { "" },
-    );
-    log_info!(
-        "{peer_s}: {sni}{out_path} -> {}（请求体 {} 字节）",
-        origin.host_header(),
-        body_in.len()
-    );
-
-    let mut recorder = Recorder::maybe(cfg, sni, &out_path, &method, &request_head, &body_in);
-
-    // 连源站
-    let upstream = match open_origin(origin, cfg, &state.client_tls).await {
-        Ok(v) => v,
-        Err(e) => {
-            log_warn!("{peer_s}: 连不上源站 {}（{e}）", origin.host_header());
-            let _ = channel
-                .write(&http::error_response(502, "Bad Gateway", &cors))
-                .await;
-            return;
-        }
-    };
-
-    let relay_result = relay(
-        &mut channel,
-        upstream,
-        &request,
-        origin,
-        cfg,
-        &cors,
-        &method,
-        peer_s,
-        &mut recorder,
-    )
-    .await;
-
-    let sent = match relay_result {
-        Ok(sent) => {
-            log_debug!("{peer_s}: 源站 {} 共回 {sent} 字节", origin.host_header());
-            sent
-        }
-        Err(e) => {
-            if e.is_client_gone() {
-                log_debug!("{peer_s}: 客户端已断开（{}），放弃本次响应", e);
-            } else {
-                log_warn!("{peer_s}: 源站 {} 出错：{e}", origin.host_header());
-            }
-            if e.head_sent {
-                // 响应头已经发出去了，客户端正在按头里的
-                // Transfer-Encoding / Content-Length 解析正文。
-                // 这时候再写一个完整的 HTTP 响应会被当成正文的一部分，
-                // 浏览器报 ERR_INVALID_CHUNKED_ENCODING——所以绝不补 502。
-                //
-                // 但若发给客户端的是 chunked，必须补一个合法的结束块
-                // `0\r\n\r\n`。否则浏览器读到 EOF 时分块语法还没闭合，
-                // 一样报 ERR_INVALID_CHUNKED_ENCODING。SSE 空闲超时、
-                // 源站中途断流都会走到这里。
-                if e.chunked {
-                    let _ = channel.write(http::chunk_end()).await;
-                    log_debug!("{peer_s}: 响应头已发出，补分块结束块后断开");
-                } else {
-                    log_debug!("{peer_s}: 响应头已发出，直接断开");
+        // ── 透传源站 ──────────────────────────────────────────────
+        let out_path = origin::origin_target(origin, &target, false);
+        // read_request_body 返回 (body, tail_consumed)：后者是 tail 里
+        // 被本次 body 用掉的字节数，剩下的留给下一轮请求（keep-alive）。
+        let (body_in, tail_consumed) =
+            match read_request_body(&mut channel, &request_head, &tail).await {
+                Ok(b) => b,
+                Err(e) => {
+                    log_warn!("{peer_s}: {e}");
+                    let _ = channel
+                        .write(&http::error_response(502, "Bad Gateway", &cors))
+                        .await;
+                    return;
                 }
-            } else {
+            };
+        let tail_remaining = tail[tail_consumed.min(tail.len())..].to_vec();
+
+        let request = http::build_origin_request(
+            &method,
+            &out_path,
+            &origin.host_header(),
+            &request_head,
+            &body_in,
+            if cfg.forward_client_ip { client_ip } else { "" },
+        );
+        log_info!(
+            "{peer_s}: {sni}{out_path} -> {}（请求体 {} 字节）",
+            origin.host_header(),
+            body_in.len()
+        );
+
+        let mut recorder = Recorder::maybe(cfg, sni, &out_path, &method, &request_head, &body_in);
+
+        let upstream = match open_origin(origin, cfg, &state.client_tls).await {
+            Ok(v) => v,
+            Err(e) => {
+                log_warn!("{peer_s}: 连不上源站 {}（{e}）", origin.host_header());
                 let _ = channel
                     .write(&http::error_response(502, "Bad Gateway", &cors))
                     .await;
+                return;
             }
-            0
+        };
+
+        let relay_result = relay(
+            &mut channel,
+            upstream,
+            &request,
+            origin,
+            cfg,
+            &cors,
+            &method,
+            close,
+            peer_s,
+            &mut recorder,
+        )
+        .await;
+
+        let sent = match relay_result {
+            Ok(sent) => {
+                log_debug!("{peer_s}: 源站 {} 共回 {sent} 字节", origin.host_header());
+                sent
+            }
+            Err(e) => {
+                if e.is_client_gone() {
+                    log_debug!("{peer_s}: 客户端已断开（{}），放弃本次响应", e);
+                } else {
+                    log_warn!("{peer_s}: 源站 {} 出错：{e}", origin.host_header());
+                }
+                if e.head_sent {
+                    if e.chunked {
+                        let _ = channel.write(http::chunk_end()).await;
+                        log_debug!("{peer_s}: 响应头已发出，补分块结束块后断开");
+                    } else {
+                        log_debug!("{peer_s}: 响应头已发出，直接断开");
+                    }
+                } else {
+                    let _ = channel
+                        .write(&http::error_response(502, "Bad Gateway", &cors))
+                        .await;
+                }
+                return; // 出错就关闭整条连接
+            }
+        };
+        if let Some(r) = recorder.take() {
+            r.close(sent as usize);
         }
-    };
-    if let Some(r) = recorder.take() {
-        r.close(sent as usize);
+
+        buf = tail_remaining;
+        if close {
+            break;
+        }
     }
+
     channel.shutdown().await;
 }
 
@@ -898,6 +968,7 @@ async fn relay(
     cfg: &ProxyConfig,
     cors: &[String],
     method: &str,
+    close: bool,
     _peer_s: &str,
     recorder: &mut Option<Recorder>,
 ) -> Result<u64, RelayError> {
@@ -927,7 +998,7 @@ async fn relay(
 
     // 头先发出去：客户端立刻能看到 200 + text/event-stream，
     // 之后每收到一段正文就立刻转发（SSE 的打字机效果靠这一步）
-    let head_out = http::rewrite_origin_head(&head, None, cors, cfg.cors);
+    let head_out = http::rewrite_origin_head(&head, None, cors, cfg.cors, close);
     channel
         .write(&head_out)
         .await
@@ -1064,17 +1135,26 @@ async fn read_head(up: &mut Upstream) -> std::io::Result<Vec<u8>> {
 /// `tail` 是读请求头时顺带读进来的字节——里面很可能已经有 body 的开头，
 /// 丢掉它就会让源站收到「Content-Length: 44 但正文 0 字节」的请求，
 /// 源站一直等那 44 字节，最后变成「源站超时」。POST/PUT 必踩。
+/// 读请求体，返回 `(body, tail_consumed)`。
+///
+/// `tail_consumed` 是 `tail` 里被本次 body 用掉的字节数。keep-alive 下
+/// 同一个 socket 会有多个请求，tail 里可能连着下一个请求的开头——
+/// 必须告诉调用方消费到哪里，剩下的才能留给下一轮。
 async fn read_request_body(
     channel: &mut TlsChannel<TcpStream>,
     head: &[u8],
     tail: &[u8],
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, usize), String> {
     if http::header(head, "transfer-encoding")
         .to_ascii_lowercase()
         .contains("chunked")
     {
+        // chunked 的 tail 消费量难以精确界定（分块边界可能在 tail 中间），
+        // keep-alive + chunked 请求体是极罕见组合；这里保守地消费整个 tail，
+        // 宁可让下一个请求从 socket 重新读（万一是 pipelining，交给上层处理）。
         let mut decoder = http::ChunkedReader::new();
         let mut body = decoder.feed(tail);
+        let consumed = tail.len();
         while !decoder.done {
             let chunk = channel.read(65536).await.map_err(|e| e.to_string())?;
             if chunk.is_empty() {
@@ -1085,20 +1165,21 @@ async fn read_request_body(
                 return Err("请求体超过 8 MiB".into());
             }
         }
-        return Ok(body);
+        return Ok((body, consumed));
     }
 
     let raw_len = http::header(head, "content-length");
     let Ok(want) = raw_len.trim().parse::<usize>() else {
-        return Ok(Vec::new()); // 没声明长度：没有请求体
+        return Ok((Vec::new(), 0)); // 没声明长度：没有请求体
     };
     if want == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
     if want > http::MAX_REQUEST_BODY {
         return Err("请求体超过 8 MiB".into());
     }
-    let mut body = tail[..want.min(tail.len())].to_vec();
+    let from_tail = want.min(tail.len());
+    let mut body = tail[..from_tail].to_vec();
     while body.len() < want {
         let take = (want - body.len()).min(65536);
         let chunk = channel.read(take).await.map_err(|e| e.to_string())?;
@@ -1107,7 +1188,7 @@ async fn read_request_body(
         }
         body.extend_from_slice(&chunk);
     }
-    Ok(body)
+    Ok((body, from_tail))
 }
 
 /// 回跳板页 / SW 脚本，不碰网络。
@@ -1179,6 +1260,79 @@ pub async fn serve(state: Arc<State>) -> std::io::Result<()> {
         let slots = slots.clone();
         tokio::spawn(async move {
             handle_client(stream, peer, state, slots).await;
+        });
+    }
+}
+
+/// 本机管理控制端口：只绑回环，提供两个端点（规范 6.3）。
+///
+/// - `POST /activate` → 打开 5 分钟窗口（重复调用重置计时），回 200
+/// - `GET /status`    → 回 JSON，含 `active` 与 `remaining_secs`
+///
+/// 这是纯 HTTP/1.1 明文服务，不走 TLS，也没有认证——因为它只绑 127.0.0.1，
+/// 本机任何进程本来就能读代理的内存，不构成额外攻击面。要远程触发请自己
+/// 用 SSH 端口转发，不要把它绑到 0.0.0.0。
+pub async fn serve_admin(port: u16, admin: Arc<crate::mock::LocalAdmin>) -> std::io::Result<()> {
+    let listener = TcpListener::bind(("127.0.0.1", port)).await?;
+    log_info!("本机管理控制端口 127.0.0.1:{port}（POST /activate，GET /status）");
+    loop {
+        let (mut stream, peer) = listener.accept().await?;
+        let admin = admin.clone();
+        let peer_s = format!("{}:{}", peer.ip(), peer.port());
+        tokio::spawn(async move {
+            // 读请求头（控制请求很短，一次读就够了；不够就再读一次）
+            let mut buf = vec![0u8; 4096];
+            let mut used = 0usize;
+            let head_end = loop {
+                if let Some(p) = http::find_sub(&buf[..used], b"\r\n\r\n") {
+                    break p + 4;
+                }
+                if used >= buf.len() {
+                    break 0;
+                }
+                match stream.read(&mut buf[used..]).await {
+                    Ok(0) | Err(_) => break 0,
+                    Ok(n) => used += n,
+                }
+            };
+            if head_end == 0 {
+                let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                return;
+            }
+            let head = &buf[..head_end];
+            let (method, target) = http::parse_request_head(head);
+            let path = target.split('?').next().unwrap_or(&target);
+
+            let (status, body, ctype): (&str, Vec<u8>, &str) = match (method.as_str(), path) {
+                ("POST", "/activate") => {
+                    admin.activate();
+                    log_info!("{peer_s}: 本机管理窗口已激活（5 分钟）");
+                    ("200 OK", br#"{"activated":true}"#.to_vec(), crate::mock::ACTIVATE_CT)
+                }
+                ("GET", "/status") => {
+                    let remaining = admin.remaining_secs();
+                    let active = admin.is_active();
+                    log_debug!("{peer_s}: 查询本机管理窗口状态（active={active}, remaining={remaining}）");
+                    let body = format!(
+                        "{{\"active\":{},\"remaining_secs\":{}}}",
+                        active, remaining
+                    )
+                    .into_bytes();
+                    ("200 OK", body, crate::mock::ACTIVATE_CT)
+                }
+                _ => (
+                    "404 Not Found",
+                    b"Not Found".to_vec(),
+                    "text/plain; charset=utf-8",
+                ),
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.write_all(&body).await;
+            let _ = stream.flush().await;
         });
     }
 }

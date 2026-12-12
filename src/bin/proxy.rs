@@ -42,8 +42,17 @@ fn main() -> ExitCode {
 
     let result = rt.block_on(async move {
         let state: Arc<State> = state;
+        // 可选的本机管理控制端口（只在 --admin-port 给定时启动）
+        let admin_port = state.cfg.admin_port;
+        let admin = state.local_admin.clone();
         tokio::select! {
             r = server::serve(state) => r,
+            r = async {
+                match admin_port {
+                    Some(port) => server::serve_admin(port, admin).await,
+                    None => std::future::pending().await,
+                }
+            } => r,
             _ = tokio::signal::ctrl_c() => {
                 log_info!("已退出");
                 Ok(())

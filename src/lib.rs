@@ -16,6 +16,7 @@ pub mod hello;
 pub mod http;
 pub mod localip;
 pub mod log;
+pub mod mock;
 pub mod net;
 pub mod origin;
 pub mod record;

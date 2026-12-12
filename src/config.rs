@@ -69,6 +69,12 @@ pub struct ProxyConfig {
     pub cors: bool,
     pub cors_origin: Option<String>,
     pub verify_upstream: bool,
+    /// 本地伪造端点（对齐 tekit mock.md 规范）。
+    /// 只匹配 changyan.com 三个域名，对其它流量无影响。
+    pub mock: crate::mock::MockConfig,
+    /// 本机管理模式控制端口。None=不启用（默认）。
+    /// 启用后在回环地址上监听，POST /activate 开窗、GET /status 查询。
+    pub admin_port: Option<u16>,
 }
 
 impl Default for ProxyConfig {
@@ -101,6 +107,8 @@ impl Default for ProxyConfig {
             cors: true,
             cors_origin: None,
             verify_upstream: false,
+            mock: crate::mock::MockConfig::default(),
+            admin_port: None,
         }
     }
 }
@@ -313,6 +321,16 @@ const PROXY_SPEC: &[(&str, bool)] = &[
     ("--no-cors", true),
     ("--cors-origin", false),
     ("--verify-upstream", true),
+    // mock 端点开关（默认全开，这里都是否定式）
+    ("--no-mock", true),
+    ("--no-block-telemetry", true),
+    ("--no-use-local-policy", true),
+    ("--no-tea-manage", true),
+    ("--no-user-strategy", true),
+    ("--no-dev-strategy", true),
+    ("--no-wob-site", true),
+    ("--no-app-site", true),
+    ("--admin-port", false),
     ("-v", true),
     ("--verbose", true),
     ("-h", true),
@@ -355,6 +373,16 @@ SNI 透传代理：按 ClientHello 里的 SNI 转发 TLS 流量
   --no-cors               不补 CORS 响应头
   --cors-origin ORIGIN    CORS 的 Allow-Origin 固定值；默认回显请求的 Origin，* 则通配
   --verify-upstream       MITM 去连上游时校验证书（默认不校验）
+  --no-mock               关闭全部本地伪造端点（默认开启）
+  --no-block-telemetry    不拦截遥测上报（#3/#4/#14 透传）
+  --no-use-local-policy   关闭本地策略 mock（#9–#13 透传）
+  --no-tea-manage         单独关闭 teaManage 素材（#9）
+  --no-user-strategy      单独关闭 user 策略素材（#10）
+  --no-dev-strategy       单独关闭 dev 策略素材（#11）
+  --no-wob-site           单独关闭 wob 站点素材（#12）
+  --no-app-site           单独关闭 appSite 素材（#13）
+  --admin-port PORT       本机管理控制端口（回环）；POST /activate 开窗 5 分钟，
+                          GET /status 查询。默认不启用
   -v, --verbose           输出调试日志
   -h, --help              显示本帮助
 ";
@@ -536,6 +564,24 @@ pub fn parse_proxy_args(argv: &[String]) -> Result<Option<ProxyConfig>, String> 
     cfg.cors = !args.flag("--no-cors");
     cfg.cors_origin = args.one("--cors-origin").map(|s| s.to_string());
     cfg.verify_upstream = args.flag("--verify-upstream");
+
+    // mock 端点开关（否定式 flag）
+    cfg.mock.enabled = !args.flag("--no-mock");
+    cfg.mock.block_telemetry = !args.flag("--no-block-telemetry");
+    cfg.mock.use_local_policy = !args.flag("--no-use-local-policy");
+    cfg.mock.tea_manage = !args.flag("--no-tea-manage");
+    cfg.mock.user_strategy = !args.flag("--no-user-strategy");
+    cfg.mock.dev_strategy = !args.flag("--no-dev-strategy");
+    cfg.mock.wob_site = !args.flag("--no-wob-site");
+    cfg.mock.app_site = !args.flag("--no-app-site");
+
+    if let Some(v) = args.one("--admin-port") {
+        cfg.admin_port = Some(
+            v.parse::<u16>()
+                .map_err(|_| format!("--admin-port 非法: {v:?}"))?,
+        );
+    }
+
     crate::log::set_verbose(args.flag("-v") || args.flag("--verbose"));
 
     Ok(Some(cfg))

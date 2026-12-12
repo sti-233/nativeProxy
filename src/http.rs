@@ -499,6 +499,7 @@ pub fn rewrite_origin_head(
     body: Option<&[u8]>,
     extra_headers: &[String],
     drop_cors: bool,
+    close: bool,
 ) -> Vec<u8> {
     let mut replace: Vec<String> = extra_headers
         .iter()
@@ -576,7 +577,12 @@ pub fn rewrite_origin_head(
     for h in extra_headers {
         out.push(h.as_bytes().to_vec());
     }
-    out.push(b"Connection: close".to_vec());
+    // keep-alive：要求复用连接时不写 Connection: close
+    out.push(if close {
+        b"Connection: close".to_vec()
+    } else {
+        b"Connection: keep-alive".to_vec()
+    });
 
     let mut res = out.join(&b"\r\n"[..]);
     res.extend_from_slice(b"\r\n\r\n");
@@ -676,7 +682,7 @@ mod tests {
     #[test]
     fn rewrite_keeps_status_and_drops_hop_headers() {
         let head = b"HTTP/1.0 404 Not Found\r\nContent-Length: 3\r\nConnection: keep-alive\r\nX-Keep: 1\r\n\r\n";
-        let out = rewrite_origin_head(head, Some(b"abc"), &[], false);
+        let out = rewrite_origin_head(head, Some(b"abc"), &[], false, true);
         let text = String::from_utf8_lossy(&out);
         assert!(text.starts_with("HTTP/1.1 404 Not Found\r\n"), "{text}");
         assert!(text.contains("X-Keep: 1"));
@@ -688,7 +694,7 @@ mod tests {
     #[test]
     fn rewrite_stream_uses_chunked_when_unknown() {
         let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
-        let out = rewrite_origin_head(head, None, &[], false);
+        let out = rewrite_origin_head(head, None, &[], false, true);
         let text = String::from_utf8_lossy(&out);
         assert!(text.contains("Transfer-Encoding: chunked"), "{text}");
     }
@@ -696,7 +702,7 @@ mod tests {
     #[test]
     fn rewrite_stream_keeps_known_length() {
         let head = b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n";
-        let out = rewrite_origin_head(head, None, &[], false);
+        let out = rewrite_origin_head(head, None, &[], false, true);
         let text = String::from_utf8_lossy(&out);
         assert!(text.contains("Content-Length: 99"), "{text}");
         assert!(!text.contains("Transfer-Encoding"));
@@ -705,14 +711,14 @@ mod tests {
     #[test]
     fn rewrite_drops_origin_cors_when_asked() {
         let head = b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
-        let out = rewrite_origin_head(head, Some(b""), &[], true);
+        let out = rewrite_origin_head(head, Some(b""), &[], true, true);
         assert!(!String::from_utf8_lossy(&out).contains("Access-Control"));
     }
 
     #[test]
     fn rewrite_204_forces_zero_length() {
         let head = b"HTTP/1.1 204 No Content\r\nContent-Length: 5\r\n\r\n";
-        let out = rewrite_origin_head(head, None, &[], false);
+        let out = rewrite_origin_head(head, None, &[], false, true);
         let text = String::from_utf8_lossy(&out);
         assert!(text.contains("Content-Length: 0"), "{text}");
         assert!(!text.contains("Transfer-Encoding"));
