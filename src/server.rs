@@ -601,14 +601,35 @@ async fn serve_origin(
         };
         let close = req_close; // 回给客户端的响应据此决定 Connection 头
 
-        // Upgrade：在路由之前判 502（规范第 8 节）
-        if http::header(&request_head, "upgrade").to_ascii_lowercase() == "websocket"
-            || !http::header(&request_head, "upgrade").is_empty()
+        // 请求合法性校验（对齐 Kotlin 参考实现 MitmServer.kt:249-255）：
+        // 多个 Host 头、target 不以 '/' 开头或含控制字符/`#`，都回 400。
+        let host_count = http::header_count(&request_head, "host");
+        if host_count > 1 {
+            let bytes = crate::mock::bad_request(close);
+            let _ = channel.write(&bytes).await;
+            log_warn!("{peer_s}: 请求带 {host_count} 个 Host 头，回 400");
+            break;
+        }
+        if !target.starts_with('/')
+            || target
+                .chars()
+                .any(|c| (c as u32) <= 32 || (c as u32) == 127 || c == '#')
         {
+            let bytes = crate::mock::bad_request(close);
+            let _ = channel.write(&bytes).await;
+            log_warn!("{peer_s}: 请求 target 非法（{target}），回 400");
+            break;
+        }
+
+        // Upgrade：在路由之前判 502（规范第 8 节）
+        if !http::header(&request_head, "upgrade").is_empty() {
             let bytes = crate::mock::upgrade_error(close);
             let _ = channel.write(&bytes).await;
             log_info!("{peer_s}: {sni} Upgrade -> 502");
-            buf = tail;
+            // 本地应答也必须先把请求体从流里读掉，否则残留的 body 会被
+            // 下一轮当成新请求的开头解析。
+            let rest = drain_body(&mut channel, &request_head, &tail).await;
+            buf = rest;
             if close {
                 break;
             }
@@ -618,7 +639,8 @@ async fn serve_origin(
         if let Some(preflight) = http::preflight_response(&request_head, cfg) {
             let _ = channel.write(&preflight).await;
             log_info!("{peer_s}: {sni} 预检请求本地应答（{target}）");
-            buf = tail;
+            let rest = drain_body(&mut channel, &request_head, &tail).await;
+            buf = rest;
             if close {
                 break;
             }
@@ -626,11 +648,24 @@ async fn serve_origin(
         }
 
         // ── mock 端点分派（规范 mock.md） ──────────────────────────
-        // host 取 SNI；path 剥离查询串。命中 Mock/Reject/Status 时
-        // 不连源站，直接回伪造应答。
-        let action = crate::mock::match_route(sni, &target, cfg, &state.local_admin);
+        // host 按 SNI → Host 头 回退（对齐 MitmServer.kt:251）。
+        // 我们这条路径永远是 TLS 终止后的请求，SNI 一定有值；Host 头只在
+        // 罕见情况（无 SNI 的兜底源站）用。path 剥离查询串。
+        // 命中 Mock/Reject/Status 时不连源站，直接回伪造应答。
+        let mock_host = if sni.is_empty() {
+            http::header(&request_head, "host")
+        } else {
+            sni.to_string()
+        };
+        let action = crate::mock::match_route(&mock_host, &target, cfg, &state.local_admin);
         if action != crate::mock::Action::Passthrough {
             let path = crate::mock::path_of(&target);
+            // 先把请求体从流里读掉，再回伪造应答。
+            //
+            // 这一步不能省：mock 端点里有 POST/PUT（比如 #4 uploadViolationV4
+            // 携带 JSON body）。不消费 body 就把 tail 丢回循环，残留的 body
+            // 会被当成下一个请求的请求行去解析，连接随即写进垃圾响应或断开。
+            let rest = drain_body(&mut channel, &request_head, &tail).await;
             // checkCodeV3 是本机管理模式的关闭信号：副作用（关窗）必须先于
             // 应答——即使写回失败，窗口也已经关了（规范 5.2）。
             if matches!(action, crate::mock::Action::CheckCode(_)) {
@@ -644,7 +679,7 @@ async fn serve_origin(
                     crate::mock::action_name(action)
                 );
             }
-            buf = tail;
+            buf = rest;
             if close {
                 break;
             }
@@ -1130,11 +1165,28 @@ async fn read_head(up: &mut Upstream) -> std::io::Result<Vec<u8>> {
     }
 }
 
-/// 读完客户端的请求体。
+/// 把请求体从流里读掉并丢弃，只返回「下一轮要用的剩余字节」。
 ///
-/// `tail` 是读请求头时顺带读进来的字节——里面很可能已经有 body 的开头，
-/// 丢掉它就会让源站收到「Content-Length: 44 但正文 0 字节」的请求，
-/// 源站一直等那 44 字节，最后变成「源站超时」。POST/PUT 必踩。
+/// 本地应答的路径（mock / 预检 / Upgrade 502）不看请求体内容，但**必须
+/// 把它从流里消费掉**。否则 keep-alive 循环会把残留的 body 当成下一个
+/// 请求的请求行去解析——典型症状是连接莫名断开，或者客户端收到一段
+/// 拼着 body 字节的垃圾响应。
+///
+/// 返回值的语义和 `read_request_body` 的 `tail_consumed` 一致：
+/// `tail` 里属于本次 body 的部分被砍掉，剩下的原样交回。
+async fn drain_body(
+    channel: &mut TlsChannel<TcpStream>,
+    head: &[u8],
+    tail: &[u8],
+) -> Vec<u8> {
+    match read_request_body(channel, head, tail).await {
+        Ok((_body, consumed)) => tail[consumed.min(tail.len())..].to_vec(),
+        // 读 body 出错（超限、连接断）时，这条连接已经不可信了。
+        // 返回空 buf 让循环在下一轮读时自然发现 EOF 并退出。
+        Err(_) => Vec::new(),
+    }
+}
+
 /// 读请求体，返回 `(body, tail_consumed)`。
 ///
 /// `tail_consumed` 是 `tail` 里被本次 body 用掉的字节数。keep-alive 下
@@ -1266,15 +1318,20 @@ pub async fn serve(state: Arc<State>) -> std::io::Result<()> {
 
 /// 本机管理控制端口：只绑回环，提供两个端点（规范 6.3）。
 ///
-/// - `POST /activate` → 打开 5 分钟窗口（重复调用重置计时），回 200
-/// - `GET /status`    → 回 JSON，含 `active` 与 `remaining_secs`
+/// - `POST /activate` 或 `GET /activate` → 打开 5 分钟窗口（重复调用重置计时），回 200
+/// - `GET /status` → 回 JSON，含 `active` 与 `remaining_secs`
+///
+/// `/activate` 同时接受 GET 是刻意的：方便在浏览器地址栏直接敲一下。
+/// 代价是别的网页可以用 `<img src="http://127.0.0.1:18445/activate">`
+/// 触发它（浏览器会真的发请求，CORS 只挡住读响应）。只绑回环时影响很小，
+/// 但如果你把它转发到外网，请只用 POST。
 ///
 /// 这是纯 HTTP/1.1 明文服务，不走 TLS，也没有认证——因为它只绑 127.0.0.1，
 /// 本机任何进程本来就能读代理的内存，不构成额外攻击面。要远程触发请自己
 /// 用 SSH 端口转发，不要把它绑到 0.0.0.0。
 pub async fn serve_admin(port: u16, admin: Arc<crate::mock::LocalAdmin>) -> std::io::Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;
-    log_info!("本机管理控制端口 127.0.0.1:{port}（POST /activate，GET /status）");
+    log_info!("本机管理控制端口 127.0.0.1:{port}（GET|POST /activate，GET /status）");
     loop {
         let (mut stream, peer) = listener.accept().await?;
         let admin = admin.clone();
@@ -1303,31 +1360,51 @@ pub async fn serve_admin(port: u16, admin: Arc<crate::mock::LocalAdmin>) -> std:
             let (method, target) = http::parse_request_head(head);
             let path = target.split('?').next().unwrap_or(&target);
 
-            let (status, body, ctype): (&str, Vec<u8>, &str) = match (method.as_str(), path) {
-                ("POST", "/activate") => {
-                    admin.activate();
-                    log_info!("{peer_s}: 本机管理窗口已激活（5 分钟）");
-                    ("200 OK", br#"{"activated":true}"#.to_vec(), crate::mock::ACTIVATE_CT)
-                }
-                ("GET", "/status") => {
-                    let remaining = admin.remaining_secs();
-                    let active = admin.is_active();
-                    log_debug!("{peer_s}: 查询本机管理窗口状态（active={active}, remaining={remaining}）");
-                    let body = format!(
-                        "{{\"active\":{},\"remaining_secs\":{}}}",
-                        active, remaining
-                    )
-                    .into_bytes();
-                    ("200 OK", body, crate::mock::ACTIVATE_CT)
-                }
-                _ => (
-                    "404 Not Found",
-                    b"Not Found".to_vec(),
-                    "text/plain; charset=utf-8",
-                ),
-            };
+            // 额外响应头（405 的 Allow）。只有 405 用到，别的留空。
+            let mut extra_head = String::new();
+            let (status, body, ctype): (&str, Vec<u8>, &str) =
+                match (method.as_str(), path) {
+                    ("GET" | "POST", "/activate") => {
+                        admin.activate();
+                        log_info!("{peer_s}: 本机管理窗口已激活（5 分钟）");
+                        ("200 OK", br#"{"activated":true}"#.to_vec(), crate::mock::ACTIVATE_CT)
+                    }
+                    ("GET", "/status") => {
+                        let remaining = admin.remaining_secs();
+                        let active = admin.is_active();
+                        log_debug!("{peer_s}: 查询本机管理窗口状态（active={active}, remaining={remaining}）");
+                        let body = format!(
+                            "{{\"active\":{},\"remaining_secs\":{}}}",
+                            active, remaining
+                        )
+                        .into_bytes();
+                        ("200 OK", body, crate::mock::ACTIVATE_CT)
+                    }
+                    // 路径对、方法不对：405 而不是 404，并告诉对方能用什么方法
+                    (_, "/activate") => {
+                        extra_head.push_str("Allow: GET, POST\r\n");
+                        (
+                            "405 Method Not Allowed",
+                            b"Method Not Allowed".to_vec(),
+                            "text/plain; charset=utf-8",
+                        )
+                    }
+                    (_, "/status") => {
+                        extra_head.push_str("Allow: GET\r\n");
+                        (
+                            "405 Method Not Allowed",
+                            b"Method Not Allowed".to_vec(),
+                            "text/plain; charset=utf-8",
+                        )
+                    }
+                    _ => (
+                        "404 Not Found",
+                        b"Not Found".to_vec(),
+                        "text/plain; charset=utf-8",
+                    ),
+                };
             let resp = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n{extra_head}Connection: close\r\n\r\n",
                 body.len()
             );
             let _ = stream.write_all(resp.as_bytes()).await;

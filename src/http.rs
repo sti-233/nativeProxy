@@ -81,6 +81,29 @@ pub fn header(head: &[u8], name: &str) -> String {
     String::new()
 }
 
+/// 统计同名头出现了几次（HTTP 允许重复，但 `Host` 只应有一个）。
+pub fn header_count(head: &[u8], name: &str) -> usize {
+    let want = name.trim().to_ascii_lowercase();
+    let mut n = 0;
+    for raw in head.split(|b| *b == b'\n') {
+        let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+        if raw.is_empty() {
+            continue;
+        }
+        let Some(colon) = raw.iter().position(|b| *b == b':') else {
+            continue;
+        };
+        let key = String::from_utf8_lossy(&raw[..colon])
+            .trim()
+            .to_ascii_lowercase();
+        // 只数请求头，跳过请求行（请求行没有冒号，上面的 position 已经过滤掉）
+        if key == want {
+            n += 1;
+        }
+    }
+    n
+}
+
 /// 逐跳字段集合判定。
 pub fn is_hop_by_hop(name: &str) -> bool {
     HOP_BY_HOP.contains(&name)

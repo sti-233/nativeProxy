@@ -326,6 +326,33 @@ async fn telemetry_toggle_passes_through() {
 // ── 规范 11.4：边界 ────────────────────────────────────────────────
 
 #[tokio::test]
+async fn bad_requests_return_400() {
+    let proxy = start_proxy(base_cfg()).await;
+
+    // 多个 Host 头 → 400
+    let resp = request(
+        proxy,
+        "api.changyan.com",
+        "GET /mdm/dev/queryApplicationByConditionV7 HTTP/1.1\r\n\
+         Host: api.changyan.com\r\nHost: evil.test\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let text = String::from_utf8_lossy(&resp);
+    assert!(text.starts_with("HTTP/1.1 400 Bad Request\r\n"), "多 Host 应回 400：{text}");
+    assert_eq!(body_of(&resp), b"Bad Request");
+
+    // target 不以 '/' 开头 → 400
+    let resp = request(
+        proxy,
+        "api.changyan.com",
+        "GET mdm/status HTTP/1.1\r\nHost: api.changyan.com\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let text = String::from_utf8_lossy(&resp);
+    assert!(text.starts_with("HTTP/1.1 400 Bad Request\r\n"), "非法 target 应回 400：{text}");
+}
+
+#[tokio::test]
 async fn upgrade_returns_502_before_route() {
     let proxy = start_proxy(base_cfg()).await;
     // 即使打的是 mock 端点，带 Upgrade 也先回 502
@@ -339,6 +366,68 @@ async fn upgrade_returns_502_before_route() {
     let text = String::from_utf8_lossy(&resp);
     assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text}");
     assert_eq!(body_of(&resp), b"Bad Gateway: Upgrade is not supported");
+}
+
+// ── 回归：mock 端点带请求体时，body 不能被当成下一个请求 ────────────
+
+/// mock 端点（#4 uploadViolationV4）是 POST 带 JSON body 的。
+/// 如果 mock 分支回完应答不消费请求体，残留的 body 会被 keep-alive 循环
+/// 当成下一个请求的开头去解析，导致连接被写进垃圾响应 / 直接断开。
+#[tokio::test]
+async fn mock_post_with_body_then_next_request_on_same_connection() {
+    let proxy = start_proxy(base_cfg()).await;
+    let tcp = TcpStream::connect(proxy).await.unwrap();
+    let name = rustls_pki_types::ServerName::try_from("api.changyan.com".to_string()).unwrap();
+    let connector = tokio_rustls::TlsConnector::from(client_config());
+    let mut tls = connector.connect(name, tcp).await.unwrap();
+
+    let body = r#"{"violationList":[{"id":1,"reason":"test"}]}"#;
+    let req1 = format!(
+        "POST /mdm/uploadViolationV4 HTTP/1.1\r\nHost: api.changyan.com\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    // 紧跟着在同一连接上发第二个请求
+    let req2 = "GET /edeb7378-8a9a-4d61-9ab3-569b84d9d37b/status HTTP/1.1\r\n\
+                Host: api.changyan.com\r\nConnection: close\r\n\r\n";
+
+    tls.write_all(req1.as_bytes()).await.unwrap();
+    tls.flush().await.unwrap();
+    tls.write_all(req2.as_bytes()).await.unwrap();
+    tls.flush().await.unwrap();
+
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while out
+        .windows(12)
+        .filter(|w| *w == b"HTTP/1.1 200" || *w == b"HTTP/1.1 400")
+        .count()
+        < 2
+    {
+        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remain.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remain, tls.read(&mut buf)).await {
+            Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break,
+            Ok(Ok(n)) => out.extend_from_slice(&buf[..n]),
+        }
+    }
+    let text = String::from_utf8_lossy(&out);
+    // 第一个响应：mock 的 MDM_OK
+    assert!(text.contains("ResultModel"), "第一个 mock 应答应在：{text}");
+    // 第二个响应：status 的 DEVICE_STATUS（证明 body 没被误当请求）
+    assert!(
+        text.contains("role\":\"device\""),
+        "第二个请求应正常应答（说明 body 已被消费）：{text}"
+    );
+    // 不该出现把 body 当请求行解析后产生的 400
+    assert!(
+        !text.contains("400 Bad Request"),
+        "body 被误当成下一个请求了：{text}"
+    );
 }
 
 // ── keep-alive：同一 TLS 连接处理多个请求 ──────────────────────────
@@ -391,6 +480,54 @@ async fn mock_module_exposes_expected_constants() {
 }
 
 // ── LOCAL_ADMIN：控制端口开窗 → #1/#2 命中 → checkCode 关窗 ──────────
+
+#[tokio::test]
+async fn admin_accepts_get_and_post_and_rejects_wrong_method() {
+    let (proxy, admin_port) = start_proxy_with_admin(base_cfg()).await;
+    let _ = proxy;
+
+    // GET /activate 也应该开窗（方便浏览器地址栏直接敲）
+    let r = admin_request(
+        admin_port,
+        "GET /activate HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(r.starts_with("HTTP/1.1 200 OK"), "GET /activate 应成功：{r}");
+    assert!(r.contains("\"activated\":true"), "{r}");
+
+    // 窗口确实开了
+    let st = admin_request(
+        admin_port,
+        "GET /status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(st.contains("\"active\":true"), "{st}");
+
+    // 方法不对 → 405 + Allow，不是 404
+    let r = admin_request(
+        admin_port,
+        "DELETE /activate HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(r.starts_with("HTTP/1.1 405 Method Not Allowed"), "{r}");
+    assert!(r.to_lowercase().contains("allow: get, post"), "{r}");
+
+    let r = admin_request(
+        admin_port,
+        "POST /status HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(r.starts_with("HTTP/1.1 405 Method Not Allowed"), "{r}");
+    assert!(r.to_lowercase().contains("allow: get"), "{r}");
+
+    // 未知路径仍是 404
+    let r = admin_request(
+        admin_port,
+        "GET /nope HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(r.starts_with("HTTP/1.1 404 Not Found"), "{r}");
+}
 
 #[tokio::test]
 async fn local_admin_full_flow() {
